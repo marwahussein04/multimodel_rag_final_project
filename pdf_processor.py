@@ -398,6 +398,71 @@ class PDFProcessorV2:
         self.tbl_det = TableDetector()
         self.sec_det = SectionDetector()
     
+    @staticmethod
+    def _merge_equation_blocks(blocks: list) -> dict:
+        """
+        Given a flat list of equation block dicts (or None sentinels),
+        group consecutive non-None blocks that are spatially close on the page
+        into merge groups.
+
+        Returns: dict mapping block_index → group_id
+        """
+        group_map   = {}   # block_index → group_id
+        group_id    = 0
+        prev_bbox   = None
+        prev_grp    = None
+        VERT_GAP    = 30   # max vertical gap (pts) to consider same equation
+
+        for i, blk in enumerate(blocks):
+            if blk is None:
+                # Sentinel: break any running group
+                prev_bbox = None
+                prev_grp  = None
+                continue
+
+            bbox = blk['bbox']
+            if (prev_bbox is not None
+                    and abs(bbox[1] - prev_bbox[3]) < VERT_GAP   # y0 of this ≈ y1 of prev
+                    and abs(bbox[0] - prev_bbox[0]) < 120):       # roughly same x-start
+                # Same group as previous
+                group_map[i] = prev_grp
+            else:
+                # Start new group
+                group_map[i] = group_id
+                prev_grp = group_id
+                group_id += 1
+
+            prev_bbox = bbox
+
+        return group_map
+
+    @staticmethod
+    def _dedup_equation_text(text: str) -> str:
+        """
+        Remove duplicated halves using sliding-prefix strategy.
+        Handles all known PyMuPDF duplication patterns.
+        """
+        import re as _re
+        if not text or len(text) < 6:
+            return text
+        s = _re.sub(r'[\n\r\t]+', ' ', text.strip())
+        s = _re.sub(r' {2,}', ' ', s)
+
+        # Strategy 1: midpoint split
+        mid = len(s) // 2
+        a, b = s[:mid].strip(), s[mid:].strip()
+        if len(a) > 4 and (b.startswith(a[:min(8, len(a))]) or a in b):
+            return a
+
+        # Strategy 2: sliding prefix
+        for split_len in range(len(s) // 3, (len(s) * 2) // 3):
+            prefix = s[:split_len]
+            rest   = s[split_len:]
+            if len(prefix) > 5 and rest.startswith(prefix[:max(4, len(prefix) - 2)]):
+                return prefix
+
+        return s
+
     def process_pdf(self, pdf_path: str) -> Dict[str, Any]:
         self.eq_counter, self.tbl_counter, self.fig_counter, self.current_section = 0, 0, 0, ""
         doc = fitz.open(pdf_path)
@@ -415,8 +480,9 @@ class PDFProcessorV2:
                 tables.append(tbl)
             
             blocks = page.get_text("blocks")
-            page_text_parts = []
-            
+            page_text_parts   = []
+            pending_eq_blocks = []   # filled during block pass, merged after
+
             for b in blocks:
                 x0, y0, x1, y1, text, block_no, block_type = b
                 text = text.strip()
@@ -447,16 +513,91 @@ class PDFProcessorV2:
                         continue
                     
                     if self.eq_det.is_equation(text, bbox):
-                        self.eq_counter += 1
-                        latex = self.eq_det.extract_latex_from_text(text)
-                        eq = ExtractedEquation(text.replace('\n', ' '), latex, page_num, bbox, self.eq_counter, self.current_section)
-                        equations.append(eq)
-                        page_text_parts.append(f"[Equation {self.eq_counter}]")
+                        # Collect for merging pass — don't create equation yet
+                        pending_eq_blocks.append({'text': text, 'bbox': bbox})
+                        page_text_parts.append(f"__EQ_PENDING_{len(pending_eq_blocks)-1}__")
                         continue
-                    
-                    page_text_parts.append(text)
-            
-            page_texts.append("\n\n".join(page_text_parts))
+
+                    else:
+                        # Non-equation block resets pending merge window
+                        pending_eq_blocks.append(None)  # sentinel
+                        page_text_parts.append(text)
+
+            # ── Pass 2: merge nearby equation blocks ──────────────────────
+            merged_eq_groups = self._merge_equation_blocks(pending_eq_blocks)
+
+            # Replace placeholders with real equation references
+            final_parts = []
+            for part in page_text_parts:
+                m = re.match(r'__EQ_PENDING_(\d+)__', part)
+                if m:
+                    blk_idx = int(m.group(1))
+                    group_id = merged_eq_groups.get(blk_idx)
+                    if group_id is not None:
+                        final_parts.append(f"__EQ_GROUP_{group_id}__")
+                    # duplicates within same group → skip (already added)
+                else:
+                    final_parts.append(part)
+
+            # Deduplicate consecutive __EQ_GROUP__ placeholders
+            seen_groups = set()
+            clean_parts = []
+            for part in final_parts:
+                if part.startswith("__EQ_GROUP_"):
+                    if part not in seen_groups:
+                        seen_groups.add(part)
+                        clean_parts.append(part)
+                else:
+                    clean_parts.append(part)
+
+            # Build actual equations from groups
+            groups: dict = {}
+            for blk_idx, grp_id in merged_eq_groups.items():
+                blk = pending_eq_blocks[blk_idx]
+                if blk is None:
+                    continue
+                groups.setdefault(grp_id, []).append(blk)
+
+            eq_group_to_number = {}
+            for grp_id in sorted(groups.keys()):
+                group_blocks = groups[grp_id]
+                # Merge text and compute merged bbox
+                merged_text = ' '.join(b['text'] for b in group_blocks)
+                merged_text = self._dedup_equation_text(merged_text)
+                x0 = min(b['bbox'][0] for b in group_blocks)
+                y0 = min(b['bbox'][1] for b in group_blocks)
+                x1 = max(b['bbox'][2] for b in group_blocks)
+                y1 = max(b['bbox'][3] for b in group_blocks)
+                merged_bbox = (x0, y0, x1, y1)
+
+                # Use equation_latex module for clean LaTeX
+                try:
+                    from equation_latex import to_latex, looks_like_math
+                    if looks_like_math(merged_text, strict=False):
+                        latex = to_latex(merged_text)
+                    else:
+                        latex = self.eq_det.extract_latex_from_text(merged_text)
+                except ImportError:
+                    latex = self.eq_det.extract_latex_from_text(merged_text)
+
+                self.eq_counter += 1
+                eq = ExtractedEquation(merged_text, latex, page_num, merged_bbox,
+                                       self.eq_counter, self.current_section)
+                equations.append(eq)
+                eq_group_to_number[grp_id] = self.eq_counter
+
+            # Final page text: replace group placeholders with [Equation N]
+            final_page_parts = []
+            for part in clean_parts:
+                m = re.match(r'__EQ_GROUP_(\d+)__', part)
+                if m:
+                    grp_id = int(m.group(1))
+                    eq_num = eq_group_to_number.get(grp_id, '?')
+                    final_page_parts.append(f"[Equation {eq_num}]")
+                elif not part.startswith('__EQ'):
+                    final_page_parts.append(part)
+
+            page_texts.append("\n\n".join(final_page_parts))
         
         num_pages = len(doc)
         doc.close()

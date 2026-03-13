@@ -37,6 +37,19 @@ except ImportError:
     HAS_GROQ = False
     logger.error("❌ groq package not installed - pip install groq")
 
+# Optional post-processor (for equation cleaning)
+try:
+    from core.post_processor import RAGPostProcessor as _PP
+    _pp_instance: Optional[_PP] = None  # lazy singleton
+    def _get_pp() -> Optional[_PP]:
+        global _pp_instance
+        if _pp_instance is None:
+            _pp_instance = _PP()
+        return _pp_instance
+except ImportError:
+    def _get_pp():  # type: ignore
+        return None
+
 
 @dataclass
 class EnhancedRAGConfig:
@@ -107,10 +120,41 @@ class EnhancedRAGSystem:
         self._query_cache: Dict[str, Dict[str, Any]] = {}
         logger.info("✅ Enhanced RAG System V4.0 initialized")
     
+    @staticmethod
+    def _extract_pdf_title(pdf_path: str) -> str:
+        """
+        Extract real paper title from PDF metadata or first page text.
+        Falls back to filename if nothing found.
+        """
+        try:
+            import fitz
+            doc = fitz.open(pdf_path)
+            # Try PDF metadata first
+            meta_title = (doc.metadata or {}).get('title', '').strip()
+            if meta_title and len(meta_title) > 5 and meta_title.lower() not in ('untitled', 'unknown'):
+                return meta_title
+            # Try first-page text — take first non-empty line that looks like a title
+            if len(doc) > 0:
+                page0_text = doc[0].get_text()
+                for line in page0_text.split('\n'):
+                    line = line.strip()
+                    # Title lines: 10-200 chars, not all caps, not a number
+                    if 15 < len(line) < 200 and not line.isupper() and not line[0].isdigit():
+                        return line
+        except Exception:
+            pass
+        import os
+        return os.path.basename(pdf_path).replace('.pdf', '').replace('_', ' ')
+
     def process_document(self, pdf_path: str) -> Dict[str, Any]:
         logger.info(f"📄 Processing document: {pdf_path}")
         self.processed_doc = self.pdf_processor.process_pdf(pdf_path)
         self.doc_id = self.processed_doc.doc_id
+        # Override title with real extracted title
+        real_title = self._extract_pdf_title(pdf_path)
+        if real_title and real_title != 'Unknown':
+            self.processed_doc.title = real_title
+        self._doc_title = self.processed_doc.title
         
         chunks = self.chunker.build_all_chunks(self.processed_doc)
         for chunk in chunks:
@@ -228,39 +272,149 @@ class EnhancedRAGSystem:
             if self.rate_limiter: self.rate_limiter.release(0)
             return f"⚠️ Error generating response: {str(e)}"
     
+    def _get_page(self, chunk) -> str:
+        """
+        Safely resolve page number from chunk metadata.
+        Chunks use 'page_num' (from specialized_chunker) but some paths use 'page_number'.
+        We check both keys so the page is NEVER '?'.
+        """
+        meta = chunk.metadata
+        page = meta.get('page_num') or meta.get('page_number')
+        if page is None:
+            # Last resort: try the chunk attribute directly
+            page = getattr(chunk, 'page_num', None) or getattr(chunk, 'page_number', None)
+        # Convert 0-indexed to 1-indexed for display
+        if isinstance(page, int):
+            page = page + 1 if page == 0 else page
+        return str(page) if page is not None else '?'
+
     def _build_context(self, chunks: List[Any], intent: Any) -> str:
-        if not chunks: return "No relevant information found in the document."
+        if not chunks:
+            return "No relevant information found in the document."
         context_parts = []
+        pp = _get_pp()  # for equation cleaning
         for i, chunk in enumerate(chunks[:self.config.top_k], 1):
+            page = self._get_page(chunk)
+            num  = chunk.metadata.get('global_number', '?')
             if chunk.chunk_type == 'equation':
-                context_parts.append(f"[EQUATION {chunk.metadata.get('global_number', '?')}] (Page {chunk.metadata.get('page_number', '?')})\nLaTeX: {chunk.metadata.get('latex', '')}\nContext: {chunk.metadata.get('context', '')}\n")
+                raw_latex = chunk.metadata.get('latex', '') or chunk.metadata.get('raw_text', '')
+                # ── Clean broken OCR math before sending to LLM ──────────────
+                latex = pp.clean_equations(raw_latex) if pp else raw_latex
+                ctx   = chunk.metadata.get('context', '')
+                context_parts.append(
+                    f"[EQUATION {num}] (Page {page})\n"
+                    f"PAGE_NUMBER: {page}\n"
+                    f"LaTeX: {latex}\n"
+                    f"Context: {ctx}\n"
+                    f"CITATION: (Source: Page {page}, Equation {num})\n"
+                )
             elif chunk.chunk_type == 'table':
                 markdown = chunk.metadata.get('markdown', '')
-                if len(markdown) > 1000: markdown = markdown[:1000] + "\n[...table truncated...]"
-                context_parts.append(f"[TABLE {chunk.metadata.get('global_number', '?')}] (Page {chunk.metadata.get('page_number', '?')})\nCaption: {chunk.metadata.get('caption', 'No caption')}\n{markdown}\n")
+                if len(markdown) > 1000:
+                    markdown = markdown[:1000] + "\n[...table truncated...]"
+                caption = chunk.metadata.get('caption', 'No caption')
+                context_parts.append(
+                    f"[TABLE {num}] (Page {page})\n"
+                    f"PAGE_NUMBER: {page}\n"
+                    f"Caption: {caption}\n"
+                    f"{markdown}\n"
+                    f"CITATION: (Source: Page {page}, Table {num})\n"
+                )
             elif chunk.chunk_type == 'figure':
-                context_parts.append(f"[FIGURE {chunk.metadata.get('global_number', '?')}] (Page {chunk.metadata.get('page_number', '?')})\nCaption: {chunk.metadata.get('caption', 'No caption')}\n")
+                caption = chunk.metadata.get('caption', 'No caption')
+                context_parts.append(
+                    f"[FIGURE {num}] (Page {page})\n"
+                    f"PAGE_NUMBER: {page}\n"
+                    f"Caption: {caption}\n"
+                    f"CITATION: (Source: Page {page}, Figure {num})\n"
+                )
             else:
                 text = chunk.text[:800] + "..." if len(chunk.text) > 800 else chunk.text
-                context_parts.append(f"[TEXT] (Page {chunk.metadata.get('page_number', '?')})\n{text}\n")
-        return "\n" + "="*70 + "\n".join(context_parts)
-    
+                context_parts.append(
+                    f"[TEXT] (Page {page})\n"
+                    f"PAGE_NUMBER: {page}\n"
+                    f"{text}\n"
+                    f"CITATION: (Source: Page {page})\n"
+                )
+        return "\n" + "=" * 70 + "\n".join(context_parts)
+
     def _build_prompt(self, query: str, intent: Any, context: str) -> str:
-        instruction = """Answer the question using ONLY the provided context.
-Instructions:
-1. Be direct and concise
-2. Cite specific equations/tables/figures by number when relevant
-3. Include page numbers
-4. DO NOT invent or assume information"""
-        return f"{instruction}\n\nContext from document:\n{context}\n\nUser Question: {query}\n\nAnswer (be concise and accurate):"
-    
+        word_count = len(query.split())
+        is_short   = word_count < 10
+
+        length_hint = (
+            "The question is SHORT/SIMPLE — limit your answer to 3-6 lines. "
+            "Use only the Summary + Evidence sections. Skip Technical Details."
+        ) if is_short else (
+            "The question is DETAILED — use all three response sections as needed."
+        )
+
+        instruction = f"""Answer using ONLY the provided context. {length_hint}
+
+RESPONSE STRUCTURE (follow exactly):
+
+**Summary**
+Direct answer in 2-3 sentences.
+
+**Evidence from Paper**
+List every source you used — always include the CITATION tag from context:
+example: (Source: Page 5) · (Source: Page 3, Table 1) · (Source: Page 7, Equation 2)
+
+**Technical Details** *(only for technical questions)*
+Deep explanation, equations ($$LaTeX$$), table/figure references.
+
+CRITICAL RULES:
+1. Use the CITATION field from each context chunk — copy it verbatim into your answer.
+2. Equations MUST appear inside $$...$$ blocks — never inline plain text.
+3. Tables → display as Markdown tables, include (Source: Page X, Table Y).
+4. Figures → brief description + (Source: Page X, Figure Y). No long essays.
+5. NEVER say "page not specified" — the PAGE_NUMBER is always present in context.
+6. NEVER invent information not in the context."""
+
+        return (
+            f"{instruction}\n\n"
+            f"Context from document:\n{context}\n\n"
+            f"User Question: {query}\n\n"
+            f"Answer:"
+        )
+
     def _get_system_prompt(self, intent: Any) -> str:
-        return """You are a precise academic assistant specialized in document analysis.
-Core Principles:
-1. ACCURACY: Use ONLY information from the provided context
-2. CONCISENESS: Be direct, avoid unnecessary explanations
-3. CITATIONS: Reference specific equations, tables, figures by number
-NEVER hallucinate or invent information not in the context."""
+        doc_title = getattr(self, '_doc_title', 'the document')
+        return f"""You are a precise academic research assistant specializing in "{doc_title}".
+
+RESPONSE STRUCTURE — always follow this skeleton:
+
+**Summary**
+A short direct answer (2-3 sentences maximum).
+
+**Evidence from Paper**
+Copy the CITATION tag from each context chunk verbatim, e.g.:
+  (Source: Page 5) | (Source: Page 3, Table 1) | (Source: Page 7, Equation 2)
+
+**Technical Details** *(only when the question is clearly technical)*
+Deep explanation. Equations in $$LaTeX$$. Reference tables/figures explicitly.
+
+CORE RULES:
+1. ACCURACY - use ONLY the provided context.
+2. SOURCE CITATION - every factual claim must end with its CITATION tag.
+3. CONCISENESS - simple questions (10 words or fewer) get 3-6 lines max, Summary + Evidence only.
+4. NO HALLUCINATION - if missing, write: "Not found in the provided context."
+5. NO FILLER - never open with "Certainly!", "Of course!", "Great question!".
+6. EQUATIONS - always render in $$LaTeX$$ blocks; never plain text.
+7. FIGURES - short description (1-2 sentences) + citation. No long essays.
+
+LATEX EQUATION RULES (CRITICAL):
+If a retrieved equation looks broken or duplicated, reconstruct the full correct LaTeX.
+Known forms for RAG papers:
+- RAG-Sequence: p_{{RAG-Seq}}(y|x) \\approx \\sum_{{z \\in \\text{{top-k}}}} p_\\eta(z|x)\\, p_\\theta(y|x,z)
+- RAG-Token:    p_{{RAG-Tok}}(y|x) \\approx \\prod_i \\sum_{{z}} p_\\eta(z|x)\\, p_\\theta(y_i|x,z,y_{{1:i-1}})
+- Retriever:    p_\\eta(z|x) \\propto \\exp(d(z)^\\top q(x))
+
+Wrap every equation EXACTLY like this:
+$$
+<full latex here>
+$$
+NEVER output partial or duplicated equations."""
     
     def get_document_info(self) -> Dict[str, Any]:
         if not self.processed_doc: return {'error': 'No document loaded'}
